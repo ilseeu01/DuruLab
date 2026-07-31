@@ -1,0 +1,358 @@
+# 두루 — AI 경로/장소 추천 가중치
+#
+# 역할: Claude에게 후보를 넘기기 전(search_places 도구) 시드/TourAPI 후보를
+#       점수순으로 잘라내는 선형 스코어러의 설정 파일.
+#       Claude가 "무엇을 고를지"를 결정하기 전에, 이 파일이 "무엇을 보여줄지"를 결정한다.
+#
+# 설계 규칙 (수정 전 반드시 읽을 것):
+#  1) 모든 피처는 [0,1] 범위에서 "높을수록 좋다". 페널티는 fit 형태로 뒤집어 표현한다
+#     (예: 이동시간 페널티 → travel_time_fit = exp(-분/tau)). 따라서 base_weights는 전부 양수.
+#  2) 하드 제약(휴무일·영업시간·폐업·최대 이동시간)은 가중치가 아니라 hard_filters에서 걸러낸다.
+#     "가중치로 낮추기"는 곧 "가끔 추천된다"는 뜻이므로 절대 제약에 쓰지 않는다.
+#  3) profile_modifiers는 base_weights에 곱셈으로 적용된다. 축(companion/pace/age/gender)별
+#     계수를 모두 곱한 뒤 base에 곱한다. 1.0 = 변화 없음.
+#  4) 학습(RECOMMEND-두루.md Stage 1~2)은 이 파일의 base_weights를 갱신하는 형태로만 한다.
+#     선형 모델을 유지하는 이유: 사람이 읽고 고칠 수 있어야 하고, reason_i18n 근거로 쓸 수 있어야 한다.
+#
+# 금지 (BM-두루.md 모델 D):
+#   유료 노출/광고 부스트 슬롯을 추가하지 않는다. 추천 신뢰가 자산이고 광고는 그걸 판다.
+#   is_local_partner는 광고가 아니라 PRD KR3(1일 1곳 이상 로컬) 달성용 제품 목표 가중치이며,
+#   guardrails.max_local_partner_share로 상한을 둔다.
+
+schema_version: 1
+weights_version: "0.1.0" # 학습으로 갱신할 때마다 올린다. 배포 로그·A/B 태깅 키
+updated_at: "2026-07-31"
+source: "hand_prior" # hand_prior | llm_judge_bt | implicit_bt | bandit  (RECOMMEND-두루.md 참조)
+notes: "Stage 0 수동 프라이어. 골든셋 평가만 통과한 상태이며 실측 학습 전."
+
+# ---------------------------------------------------------------------------
+# 1. 하드 필터 — 점수 계산 전에 후보에서 제외
+# ---------------------------------------------------------------------------
+hard_filters:
+  respect_closed_dates: true # Place.closed_dates에 해당 날짜 포함 → 제외
+  respect_open_hours: true # 도착 예정 시각에 영업 안 함 → 제외
+  open_hours_grace_min: 20 # 개점 20분 전 도착까지는 허용(대기 가능)
+  min_stay_before_close_min: 30 # 마감까지 30분 미만 남으면 제외 (헛걸음 방지)
+  drop_permanently_closed: true # place_features.permanently_closed (LOCALDATA 폐업) → 제외
+  drop_missing_taxi_fields: true # addr_road_ko 또는 좌표 없음 → 제외 (P0 목적지 카드 불가)
+
+  # 한 슬롯 이동 상한. 제주는 제주시↔서귀포 남단이 택시 약 55~60분이므로
+  # 70분으로 두면 섬 안의 거의 모든 조합이 통과해 필터가 무력해진다.
+  # override가 하나라도 적용되면 그중 최솟값을 쓰고, 없으면 max_travel_min을 쓴다.
+  # (pace는 항상 값이 있으므로 실질 기본값은 pace 쪽이다)
+  max_travel_min: 50
+  max_travel_min_overrides:
+    pace:
+      relaxed: 40 # 여유 여행은 이동에 시간을 쓰지 않는다
+      balanced: 50
+      packed: 65 # 많이 보려면 이동을 감수
+    companion:
+      family: 35 # 차 안에서 아이가 버티는 시간
+      parents: 35 # 어르신 동반
+      group: 40 # 대인원 차량 수배·집합 비용
+    party_size:
+      "5plus": 40 # 차량이 나뉘면 긴 이동에서 일행이 흩어진다
+
+  drop_already_planned: true # 같은 트립에 이미 들어간 place_id → 제외
+
+# ---------------------------------------------------------------------------
+# 2. 정규화 상수 — 피처를 [0,1]로 만들 때 쓰는 스케일
+# ---------------------------------------------------------------------------
+normalization:
+  travel_time_tau_min: 25 # travel_time_fit = exp(-분 / tau). 25분에서 약 0.37
+  detour_max_extra_min: 40 # 우회 추가시간이 이 값이면 detour_fit = 0
+  popularity_log_cap: 500000 # 연 방문자수(데이터랩) 로그 정규화 상한
+  freshness_half_life_days: 180 # 운영시간 확인 후 180일에 data_freshness ≈ 0.5
+  open_margin_target_min: 120 # 마감까지 120분 이상 여유면 open_margin_fit = 1
+  stay_min_range: [20, 240] # avg_stay_min 정규화 범위
+  foreigner_ratio_full_score: 0.25 # 외국인 비중 25% 이상이면 foreigner_familiarity = 1.0
+  #   실측 분포: 제주목관아지 34% · 성산일출봉 25% · 정방폭포 22% · 카멜리아힐 2%
+
+# 피처값을 계산할 수 없을 때(데이터 없음) 쓰는 중립값.
+# 0.5가 기본. 데이터 없음이 이득이 되면 안 되므로 1.0을 쓰지 않는다.
+neutral_values:
+  detour_fit: 0.5
+  area_coherence: 0.5
+  pace_fit: 0.5
+  companion_fit: 0.5
+  popularity: 0.35 # 인기도 데이터 없는 곳은 약간 불리 (신규/미검증 POI)
+  foreigner_familiarity: 0.4 # 외국인 통계는 관광지 일부만 있어 중립을 살짝 낮게
+  neural_affinity: 0.5 # 모델 미학습·미등록 장소는 중립
+  data_freshness: 0.4
+  time_of_day_fit: 0.5
+  weather_indoor_fit: 0.5
+
+# ---------------------------------------------------------------------------
+# 3. 기본 가중치 — 모든 프로필의 출발점
+#    총합으로 나눠 정규화하므로 절대값보다 상대 비율이 의미 있다.
+# ---------------------------------------------------------------------------
+base_weights:
+  # --- 동선/이동 (렌터카 불가 = 택시·버스 의존이므로 비중이 크다) ---
+  travel_time_fit: 1.00 # 앵커로부터 이동시간
+  detour_fit: 0.70 # 다음 고정 지점(숙소 등)까지 우회 증가분
+  area_coherence: 0.60 # 그날의 주 권역 유지 (제주시/서귀포/성산/한림…)
+
+  # --- 프로필 적합 ---
+  category_affinity: 1.20 # 여행 스타일 ↔ 카테고리/테마 매칭 (가장 큰 단일 가중치)
+  companion_fit: 0.55 # 혼자/커플/친구/가족/부모님/단체 적합도
+  # 연령대 피처는 없다 — 온보딩에 연령 문항이 없어 입력 소스가 없다.
+  # 문항이 생기면 age_fit + profile_modifiers.age_band + PlaceFeature.age_tags를 되살린다.
+  pace_fit: 0.35 # 여유/보통/빽빽 ↔ 평균 체류시간 (UI 문항 미확정 — profile.Pace 주석 참조)
+  # 성별은 여기에 피처가 없다. 장소에 '성별'이라는 속성이 없기 때문이다.
+  # 성별은 §4 profile_modifiers.gender와 세그먼트 학습에서 모델 입력으로 작동한다.
+
+  # --- 두루 고유 제품 목표 ---
+  local_partner: 0.80 # 로컬 상권 (PRD KR3). saturation으로 하루 목표 후 감쇠
+  bubble_avoidance: 0.30 # 중국인 버블(면세점·중국계 체인) 회피
+  payment_compat: 0.45 # alipay/wechatpay 결제 가능성 (중국인 FIT 실사용 조건)
+  taxi_card_ready: 0.50 # 도로명주소·전화 완비 = 목적지 카드 품질 (PRD KR2)
+
+  # --- 상황 ---
+  weather_indoor_fit: 0.65 # 강수확률 × 실내여부 (재계획 엔진과 동일 신호)
+  time_of_day_fit: 0.60 # 시간대 ↔ 카테고리 (점심에 식당, 저녁에 야경)
+  open_margin_fit: 0.55 # 마감까지 여유
+
+  # --- 학습된 신경망 점수 ---
+  # 투타워 모델(neural.py)이 텍스트 임베딩으로 계산한 취향 적합도.
+  # category_affinity와 역할이 겹치지만 다른 것을 본다:
+  #   category_affinity  큐레이션된 카테고리 표 — 정확하지만 태그·카테고리가 있어야 한다
+  #   neural_affinity    이름·설명 텍스트에서 학습 — 태그 없는 장소(약 1,000곳)도 커버한다
+  # 모델 파일이 없으면 중립값으로 처리되어 학습 전에도 서버가 동작한다.
+  #
+  # 값 0.4는 스윕 실측으로 정했다 (tools/eval_ranking.py, 프로필 120개 × 상위 12곳):
+  #   가중치   태그적합도            외국인방문평균
+  #   0.0      0.3783               7,974
+  #   0.2      0.4045 (+6.9%)       7,758 (-2.7%)   ← 효율 최고
+  #   0.4      0.4257 (+12.5%)      7,039 (-11.7%)  ← 채택
+  #   0.8      0.4653 (+23.0%)      6,423 (-19.5%)
+  #   1.2      0.4990 (+31.9%)      5,270 (-33.9%)
+  # 0.4 이후는 취향 적합도와 인기도가 거의 1:1로 교환된다.
+  # 외국인 방문 하락이 전부 손실은 아니다 — 외국인 방문 상위는 성산일출봉·주상절리 같은
+  # '버블 안' 코스일 수 있고 PRD는 버블 밖 로컬을 지향한다. 그래서 ②를 절대 지표로 보지 않는다.
+  # 베타 로그(실제 방문·스킵)가 쌓이면 이 값을 다시 정한다.
+  neural_affinity: 0.40
+
+  # --- 품질/다양성 ---
+  popularity: 0.40 # 총 방문자 수(내국인+외국인) 기반 인기도
+  foreigner_familiarity: 0.50 # 외국인 방문 비중 — 언어 장벽이 낮다는 실측 신호
+  data_freshness: 0.20 # 운영시간 정보 최신성 (TDD §9 TourAPI 신뢰도 리스크 대응)
+  diversity: 0.45 # 이미 고른 카테고리와 겹치면 감점
+
+# ---------------------------------------------------------------------------
+# 4. 프로필 수정자 — 온보딩 첫 화면 입력에서 유도
+#    ※ 온보딩 문항 자체는 UI/UX 확정 전. 아래 축 이름이 계약이며,
+#      화면 문구가 바뀌어도 축 값만 매핑해주면 이 파일은 그대로 쓴다.
+# ---------------------------------------------------------------------------
+profile_modifiers:
+  companion:
+    solo: # 혼자 여행
+      travel_time_fit: 0.9 # 혼자면 이동 피로 감수 폭이 넓다
+      companion_fit: 1.3
+      local_partner: 1.15 # 로컬 가게 진입 장벽이 가장 큰 세그먼트 = 두루 효용 최대
+      taxi_card_ready: 1.2 # 도와줄 동행이 없으므로 카드 품질이 더 중요
+      popularity: 0.9
+    couple: # 커플
+      companion_fit: 1.4
+      category_affinity: 1.1
+      pace_fit: 1.1
+    friends: # 친구
+      companion_fit: 1.3
+      diversity: 1.2
+      popularity: 1.1
+    family: # 가족
+      travel_time_fit: 1.45 # 이동이 곧 리스크
+      companion_fit: 1.6
+      weather_indoor_fit: 1.3
+      open_margin_fit: 1.2
+      pace_fit: 1.3
+      popularity: 1.15 # 검증된 곳 선호
+      local_partner: 0.9 # 로컬 목표는 유지하되 우선순위를 낮춘다
+    parents: # 부모님 (어르신 동반)
+      travel_time_fit: 1.5
+      companion_fit: 1.5
+      open_margin_fit: 1.25
+      pace_fit: 1.4
+      area_coherence: 1.2
+    group: # 단체
+      travel_time_fit: 1.35 # 대인원 차량 수배가 어려워 이동 비용이 크다
+      companion_fit: 1.5 # 수용 인원이 되는 곳이어야 한다
+      area_coherence: 1.3 # 권역을 벗어나면 전원 이동 비용이 곱해진다
+      popularity: 1.2 # 검증된 곳 선호
+      local_partner: 0.7 # 소규모 로컬 가게는 단체를 못 받는 경우가 많다
+      diversity: 0.9
+
+  pace:
+    relaxed: # 여유있는 여행
+      travel_time_fit: 1.3
+      area_coherence: 1.3
+      pace_fit: 1.4
+      diversity: 0.9
+    balanced: {} # 기본값. 수정 없음
+    packed: # 빽빽하게 많이
+      travel_time_fit: 0.85
+      area_coherence: 0.9
+      diversity: 1.3
+      popularity: 1.1
+      pace_fit: 1.2
+
+  # 인원 수(1~10 스테퍼). 3~4명에서 택시 1대가 빡빡해지고, 5명 이상은 차량이 나뉜다 —
+  # 이동 비용이 인원에 따라 질적으로 달라지므로 버킷으로 반영한다.
+  party_size:
+    "1":
+      travel_time_fit: 0.95 # 혼자면 이동 유연성이 크다
+      local_partner: 1.1 # 1인석이 있는 작은 가게에 들어가기 쉽다
+    "2": {} # 기본값(온보딩 초기값도 2)
+    "3_4":
+      travel_time_fit: 1.15
+      companion_fit: 1.1
+    "5plus":
+      travel_time_fit: 1.35 # 차량이 나뉘어 집합·이동 비용이 곱해진다
+      area_coherence: 1.2
+      popularity: 1.15 # 대인원을 받아본 곳일 확률
+      local_partner: 0.75 # 소규모 로컬 가게는 5명 이상을 못 받는 경우가 많다
+
+  # 성별은 모델 입력이다. 단, 계수를 **손으로 채우지 않고 중립(빈 표)에서 출발한다.**
+  #   "여성 → 카페 가중치 ×1.3"을 사람이 써넣으면 그건 데이터가 아니라 고정관념이고,
+  #   한번 넣으면 학습이 그 값을 출발점으로 삼아 스스로 강화한다.
+  #   대신 두 경로로 데이터가 채운다 (RECOMMEND-두루.md §3~4):
+  #     Stage 1  LLM-as-judge 프롬프트에 성별을 넣고 쌍 비교 → 회귀로 계수 추정
+  #     Stage 2  실제 사용 로그의 세그먼트별 학습 (profile.segment_key()가 성별을 포함)
+  #   그때까지 성별은 점수를 바꾸지 않는다. 값이 채워지면 이 주석에 근거(데이터 규모·기간)를 남긴다.
+  gender:
+    female: {}
+    male: {}
+
+# ---------------------------------------------------------------------------
+# 5. 여행 스타일 → 카테고리 친화도 (category_affinity 피처의 입력)
+#    키는 온보딩 화면의 6개 선택지와 1:1이다: 쇼핑·미식·휴양·액티비티·자연·카페.
+#    다중 선택이면 카테고리별 최댓값을 쓴다(합산하면 많이 고른 사용자가 전부 1.0이 된다).
+#    place_features.theme_tags와 직접 매칭되면 theme_bonus까지 반영.
+#    ※ 카테고리(attraction/food/…)는 API-두루.md §1.2 Place.category 값이다. 다른 어휘다.
+# ---------------------------------------------------------------------------
+category_affinity:
+  theme_bonus: 0.25 # theme_tags에 여행 스타일이 직접 있으면 +0.25 (상한 1.0)
+  interests:
+    # ⚠ package(패키지 🧳)의 의미가 확정되지 않았다. 현재는 "패키지 여행처럼 유명한
+    #   필수 코스 위주"로 해석해 attraction·market을 높였다. '쇼핑'이라는 뜻이면
+    #   shop: 1.00 / market: 0.90 으로 바꿔야 한다. RECOMMEND-두루.md §9 미해결 질문.
+    package: { attraction: 1.00, market: 0.70, shop: 0.55, food: 0.45, cafe: 0.30, etc: 0.40 }
+    food: { food: 1.00, market: 0.75, cafe: 0.55, attraction: 0.25, shop: 0.20, etc: 0.25 }
+    resort: { attraction: 0.80, cafe: 0.75, etc: 0.60, food: 0.40, market: 0.20, shop: 0.15 }
+    activity: { attraction: 0.95, etc: 0.65, food: 0.30, cafe: 0.20, market: 0.20, shop: 0.15 }
+    nature: { attraction: 1.00, cafe: 0.45, food: 0.30, market: 0.25, shop: 0.10, etc: 0.35 }
+    cafe: { cafe: 1.00, food: 0.50, attraction: 0.35, market: 0.25, shop: 0.25, etc: 0.25 }
+
+# ---------------------------------------------------------------------------
+# 6. 시간대 적합 (time_of_day_fit)
+#    슬롯 시작 시각이 속한 구간의 카테고리 점수를 쓴다.
+# ---------------------------------------------------------------------------
+time_of_day:
+  slots:
+    - { name: morning, from: "06:00", to: "11:00",
+        scores: { cafe: 0.85, attraction: 0.90, food: 0.45, market: 0.90, shop: 0.40, etc: 0.60 } }
+    - { name: lunch, from: "11:00", to: "14:00",
+        scores: { food: 1.00, market: 0.85, cafe: 0.55, attraction: 0.60, shop: 0.45, etc: 0.50 } }
+    - { name: afternoon, from: "14:00", to: "17:30",
+        scores: { attraction: 1.00, cafe: 0.85, shop: 0.75, market: 0.70, food: 0.40, etc: 0.70 } }
+    - { name: sunset, from: "17:30", to: "19:30",
+        scores: { attraction: 0.95, food: 0.85, cafe: 0.70, shop: 0.55, market: 0.35, etc: 0.60 } }
+    - { name: dinner, from: "19:30", to: "22:00",
+        scores: { food: 1.00, cafe: 0.55, shop: 0.45, attraction: 0.40, market: 0.25, etc: 0.45 } }
+    - { name: late, from: "22:00", to: "06:00",
+        scores: { food: 0.70, cafe: 0.45, etc: 0.35, shop: 0.25, attraction: 0.15, market: 0.10 } }
+
+# ---------------------------------------------------------------------------
+# 7. 권역 인접도 (area_coherence)
+#    같은 권역 = 1.0, 인접 = adjacent_score, 그 외 = 0.0
+# ---------------------------------------------------------------------------
+#    제주 행정구역 기준. 섬(우도·추자)은 배를 타야 하므로 인접 권역을 두지 않는다 —
+#    같은 날 일정에 섞이면 이동시간 mock이 배편을 모른 채 통과시킨다.
+areas:
+  adjacent_score: 0.6
+  adjacency:
+    jeju_city: [aewol, jocheon] # 제주시 동 지역
+    aewol: [jeju_city, hallim] # 애월읍
+    hallim: [aewol, hangyeong] # 한림읍
+    hangyeong: [hallim, daejeong] # 한경면
+    daejeong: [hangyeong, andeok] # 대정읍
+    andeok: [daejeong, seogwipo] # 안덕면
+    seogwipo: [andeok, namwon] # 서귀포시 동 지역
+    namwon: [seogwipo, pyoseon] # 남원읍
+    pyoseon: [namwon, seongsan] # 표선면
+    seongsan: [pyoseon, gujwa] # 성산읍
+    gujwa: [seongsan, jocheon] # 구좌읍
+    jocheon: [gujwa, jeju_city] # 조천읍
+    hallasan: [jeju_city, seogwipo, andeok, namwon] # 한라산 국립공원
+    udo: [] # 우도 — 배편 필요
+    chuja: [] # 추자도 — 배편 필요
+
+# ---------------------------------------------------------------------------
+# 8. 결제수단 적합 (payment_compat)
+# ---------------------------------------------------------------------------
+payment_compat:
+  alipay: 1.00
+  wechatpay: 1.00
+  card: 0.60 # 중국 발급 카드는 한국 가맹점에서 실패율이 있다
+  zeropay: 0.45
+  cash_only: 0.20
+  unknown: 0.35
+
+# ---------------------------------------------------------------------------
+# 9. 포화(saturation) — 목표 달성 후 가중치를 스스로 낮추는 장치
+# ---------------------------------------------------------------------------
+saturation:
+  local_partner:
+    target_per_day: 1 # PRD KR3
+    after_target_multiplier: 0.35 # 하루 1곳 확보 후에는 로컬 가중치를 35%로
+    # 관심사 적합도로 로컬 부스트를 게이팅한다: local = gate + (1-gate) × category_affinity.
+    # 0.30이면 관심사와 전혀 안 맞는 로컬 가게는 부스트의 30%만 받는다.
+    # 이게 없으면 로컬 파트너가 전부 음식점인 현 시드에서 '자연+카페' 사용자의
+    # 상위 3곳이 모두 국수집이 된다 (실측 확인).
+    affinity_gate: 0.30
+  diversity:
+    same_category_penalty: 0.55 # 이미 같은 카테고리가 있으면 diversity 피처값
+    same_category_twice_penalty: 0.15 # 2개 이상이면
+
+# ---------------------------------------------------------------------------
+# 10. 가드레일 — 학습이 가중치를 어떻게 바꿔도 반드시 지켜야 하는 선
+#     tune_weights.py와 CI가 이 값을 검사한다.
+# ---------------------------------------------------------------------------
+guardrails:
+  no_paid_promotion: true # 불변. BM-두루.md 모델 D
+  min_local_partner_in_topn: 1 # 랭킹 결과에 로컬 후보가 있으면 최소 1곳은 넣는다(쿼터)
+  max_local_partner_share: 0.4 # 단, 상위 N의 40%를 넘지 않는다
+  max_weight: 2.0 # 학습이 특정 피처를 독점하지 못하게
+  min_weight: 0.0 # 음수 금지 (피처는 모두 higher-is-better)
+  frozen_weights: [] # 학습이 건드리지 못하는 가중치 (현재 없음)
+
+  # 제품 요구사항이 걸린 피처의 하한. 학습이 0으로 지우지 못하게 한다.
+  # 실측 근거: 골든셋 3슬롯(쌍 20개)으로 fit을 돌렸을 때 taxi_card_ready가 0.50→0.03,
+  # payment_compat 0.45→0.00으로 붕괴했다. 데이터가 적으면 학습은 제품 제약을 모른다.
+  min_weight_per_feature:
+    travel_time_fit: 0.50 # 렌터카 불가 = 이동이 항상 비용 (PRD 배경)
+    taxi_card_ready: 0.30 # 목적지 카드 탑승 성공률 (PRD KR2)
+    local_partner: 0.40 # 로컬 상권 1일 1곳 (PRD KR3)
+    weather_indoor_fit: 0.30 # 돌발 재계획 엔진과 판정 신호를 공유해야 한다
+    payment_compat: 0.20 # 결제 안 되는 가게를 추천하면 완주가 깨진다
+    foreigner_familiarity: 0.25 # 두루의 존재 이유(언어 장벽)와 직결
+  required_features: # 하나라도 빠지면 로드 실패 (오타로 조용히 0이 되는 사고 방지)
+    - travel_time_fit
+    - category_affinity
+    - local_partner
+    - taxi_card_ready
+    - weather_indoor_fit
+    - foreigner_familiarity
+
+# ---------------------------------------------------------------------------
+# 11. 랭킹 출력
+# ---------------------------------------------------------------------------
+ranking:
+  top_n: 12 # Claude 컨텍스트에 넣을 후보 수 (토큰 비용 ↔ 선택 폭)
+  explain_top_k: 3 # reason_i18n 근거로 쓸 상위 기여 피처 수
+  min_score: 0.28 # 이 점수 미만은 후보에서 뺀다 (억지 추천 방지)
+
+changelog:
+  - version: "0.1.0"
+    date: "2026-07-31"
+    source: hand_prior
+    note: "초기 프라이어. 렌터카 불가 전제로 이동 관련 가중치를 크게, 성별은 0으로 시작."

@@ -1,0 +1,20 @@
+# 비밀값 — 절대 커밋 금지
+.env
+.env.*
+*.pem
+*.key
+
+# Google Places 응답 캐시 — 약관상 재배포 불가 (25일 TTL 로컬 캐시)
+data/cache/
+data/raw/
+
+# 대용량 중간 산출물
+data/nn/
+*.npy
+
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.DS_Store

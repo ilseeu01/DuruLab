@@ -1,0 +1,53 @@
+{
+  "name": "duru-two-tower-recommender",
+  "version": "0.1.0",
+  "task": "profile-conditioned place ranking for Jeju travel",
+  "architecture": "two-tower (dual encoder), cosine similarity",
+  "text_encoder": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (frozen, 384d)",
+  "trainable_params": 14080,
+  "embedding_dim": 32,
+  "places_in_model": 1956,
+  "loss": "BPR (Bradley-Terry pairwise)",
+  "training_pairs": 32000,
+  "holdout_split": "place-level 80/20",
+  "holdout_pair_accuracy": 0.968,
+  "baseline_pair_accuracy": 0.582,
+  "per_companion_accuracy": {
+    "solo": 0.942,
+    "couple": 0.952,
+    "friends": 0.973,
+    "family": 0.96,
+    "parents": 0.921,
+    "group": 0.956
+  },
+  "labels": "VisitJeju tag-derived preference pairs (no user logs)",
+  "runtime": "numpy only (no torch needed for inference)",
+  "profile_schema": {
+    "genders": [
+      "female",
+      "male"
+    ],
+    "companions": [
+      "solo",
+      "couple",
+      "friends",
+      "family",
+      "parents",
+      "group"
+    ],
+    "party_buckets": [
+      "1",
+      "2",
+      "3_4",
+      "5plus"
+    ],
+    "interests": [
+      "package",
+      "food",
+      "resort",
+      "activity",
+      "nature",
+      "cafe"
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+# 추론(런타임) — 이것만으로 tools/demo_rank.py 가 동작한다
+numpy>=1.26
+pyyaml>=6.0
+pydantic>=2.0
+
+# 테스트
+pytest>=8.0
+
+# 학습 전용 (추론에는 불필요)
+# torch>=2.0
+# sentence-transformers>=3.0
+# xlrd>=2.0            # 입장객 통계 .xls 파싱
+# certifi              # macOS 루트 인증서
